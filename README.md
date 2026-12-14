@@ -63,7 +63,7 @@ We could not find or test official software for these keyboards, so this table o
 |---|---|
 | **Stars80** (USB `342D:E401`, VIA protocol v12) | Working: effect, brightness, speed, colour and save, tested on real hardware |
 | Other keyboards with VIA firmware | Expected to work through the same driver; not tested |
-| **STELLA87** (2.4G receiver `0C45:FEFE`) | Detected only. The keyboard did not answer any lighting request in our tests, so it cannot be controlled yet. Help wanted |
+| Stars80 over its **2.4G wireless dongle** (`0C45:FEFE`, reports itself as "STELLA87") | Detected only. Lighting control over wireless is not confirmed yet (only tested while the keyboard was on the cable); use the USB cable to change lighting. Help wanted |
 
 Known limits on the Stars80:
 - The keyboard does not report effect names, so the names shown are best guesses from the standard QMK order and some may be labelled wrongly.
@@ -97,7 +97,7 @@ Close the vendor's software and VIA/web configurators first: only one program ca
 
 ## Adding a keyboard
 
-Each keyboard is one file in `src/main/drivers/`. The interface is described in [`src/main/drivers/CONTRACT.md`](src/main/drivers/CONTRACT.md). Pull requests are welcome, especially for the STELLA87.
+Each keyboard is one file in `src/main/drivers/`. The interface is described in [`src/main/drivers/CONTRACT.md`](src/main/drivers/CONTRACT.md). Pull requests are welcome, especially for lighting control over the 2.4G dongle.
 
 ## License
 

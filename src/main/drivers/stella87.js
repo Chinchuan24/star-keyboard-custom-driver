@@ -1,5 +1,5 @@
 'use strict';
-// STELLA87 (SONiX VID 0x0C45) driver.
+// Stars80 2.4G wireless receiver (SONiX 0C45:FEFE, reports itself as "STELLA87") driver.
 //
 // What the hardware is: PID 0xFEFE is the generic 2.4 GHz receiver used by a family of
 // SONiX-based boards (AJAZZ MK87 / AK980 PRO, AULA MINI60 HE PRO, EWEADN Smart875, ...).
@@ -166,7 +166,7 @@ class Stella87Driver {
 
   getInfo() {
     const base = {
-      name: this.dev.product || 'STELLA87',
+      name: 'Stars80 wireless receiver',
       vendorId: this.dev.vendorId,
       productId: this.dev.productId,
       firmware: this.dev.release != null ? `0x${this.dev.release.toString(16).padStart(4, '0')}` : 'unknown',
@@ -174,7 +174,7 @@ class Stella87Driver {
     if (!this.live) {
       return {
         ...base,
-        protocol: 'unsupported (2.4G receiver detected; keyboard not answering - wake it and retry)',
+        protocol: 'idle (keyboard is on the cable - lighting is controlled through the wired Stars80 entry)',
         capabilities: { effects: [], brightness: null, speed: null, color: false, perKey: false, save: false, reactiveEffects: [], softwareEffects: false },
       };
     }
@@ -291,7 +291,7 @@ class Stella87Driver {
 
   _checkLive() {
     if (!this.hid) throw new Error('STELLA87 is not open');
-    if (!this.live && !this.blind) throw new Error('STELLA87 keyboard is not answering through its 2.4G receiver (asleep or off?). Press a key and retry.');
+    if (!this.live && !this.blind) throw new Error('The Stars80 is not answering through its 2.4G receiver. If it is on the cable, use the wired Stars80 entry instead.');
   }
 
   // ---- transport -------------------------------------------------------------------------
