@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:;" />
+  <title>Star Keyboard Driver</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="bg-grid" aria-hidden="true"></div>
+  <div class="titlebar">
+    <div class="brand">
+      <img src="../../assets/icon.png" alt="" class="brand-logo" />
+      <span class="brand-name">STAR<span>//</span>KEYBOARD DRIVER</span>
+      <span class="tag tag-red hidden" id="mockBadge" title="Running with a simulated keyboard (KEYGLOW_MOCK=1)">MOCK</span>
+    </div>
+    <div class="titlebar-center">
+      <div class="device-select" id="deviceSelect">
+        <button class="device-select-btn" id="deviceSelectBtn" title="Choose which keyboard you are editing">
+          <span class="dot" id="deviceSelectDot"></span>
+          <span id="deviceSelectLabel">No keyboard</span>
+          <span class="chev" data-icon="chevron"></span>
+        </button>
+        <div class="device-menu hidden" id="deviceMenu"></div>
+      </div>
+      <label class="sync-toggle" title="When on, every change is applied to all connected keyboards at once">
+        <input type="checkbox" id="syncAll" class="switch" /><span>Sync all keyboards</span>
+      </label>
+    </div>
+    <div class="titlebar-right">
+      <button class="hud-btn ghost small" id="paletteBtn" title="Search actions, profiles and effects (Ctrl+K)"><span data-icon="search"></span>Ctrl+K</button>
+      <button class="hud-btn ghost small" id="lightsBtn" title="Turn all keyboard lights off or back on"><span data-icon="power"></span><span id="lightsLabel">Lights on</span></button>
+    </div>
+  </div>
+
+  <div class="shell">
+    <nav class="sidebar">
+      <div class="mono-label">// NAVIGATION</div>
+      <a class="nav-item active" data-page="devices" title="See connected keyboards"><span data-icon="keyboard"></span>Devices</a>
+      <a class="nav-item" data-page="lighting" title="Change effect, colour, brightness and speed"><span data-icon="sun"></span>Lighting</a>
+      <a class="nav-item" data-page="effects" title="Music, screen, CPU and focus-timer effects"><span data-icon="sparkles"></span>Effects Studio</a>
+      <a class="nav-item" data-page="profiles" title="Save looks and switch them per app"><span data-icon="layers"></span>Profiles</a>
+      <a class="nav-item" data-page="settings" title="Startup, hotkeys, schedule and more"><span data-icon="gear"></span>Settings</a>
+      <div class="sidebar-spacer"></div>
+      <div class="status-panel">
+        <div class="mono-label">SYS.STATUS</div>
+        <div class="st-row"><span>Keyboards</span><b id="sbDevices">0</b></div>
+        <div class="st-row"><span>Profile</span><b id="sbProfile">None</b></div>
+        <div class="st-row"><span>Live effect</span><b id="sbFx">Idle</b></div>
+      </div>
+    </nav>
+
+    <main class="content">
+      <!-- DEVICES -->
+      <section class="page active" id="page-devices">
+        <header class="page-head">
+          <div>
+            <div class="mono-label">// 01 DEVICES</div>
+            <h1 class="page-title" data-text="Devices">Devices</h1>
+            <p class="sub">Keyboards are found automatically every 2 seconds. Plug one in and it appears here.</p>
+          </div>
+          <div class="head-actions">
+            <button class="hud-btn" id="rescanBtn" title="Look for keyboards again right now"><span data-icon="refresh"></span>Scan again</button>
+          </div>
+        </header>
+        <div class="device-grid" id="deviceGrid"></div>
+        <div class="panel">
+          <div class="mono-label">// DRIVER STATUS</div>
+          <div class="diag-list" id="driverList"></div>
+        </div>
+      </section>
+
+      <!-- LIGHTING -->
+      <section class="page" id="page-lighting">
+        <header class="page-head">
+          <div>
+            <div class="mono-label">// 02 LIGHTING</div>
+            <h1 class="page-title" data-text="Lighting">Lighting</h1>
+            <p class="sub" id="lightingSub">Changes show on your keyboard instantly. Press "Save to keyboard" to keep them after unplugging.</p>
+          </div>
+          <div class="head-actions">
+            <span class="applied" id="appliedFlag">Applied</span>
+            <button class="hud-btn" id="resetBtn" title="Undo your changes: go back to the lighting the keyboard had when it was connected"><span data-icon="undo"></span>Undo changes</button>
+            <button class="hud-btn primary" id="saveBtn" title="Store the current lighting in the keyboard's memory"><span data-icon="save"></span>Save to keyboard</button>
+          </div>
+        </header>
+        <div class="needs-device" data-empty="Plug in your keyboard to change its lighting.">
+          <div class="panel preview-panel">
+            <div class="panel-head">
+              <div class="mono-label">// LIVE PREVIEW</div>
+              <div class="preview-meta" id="previewMeta"></div>
+            </div>
+            <canvas id="kbCanvas" class="kb-canvas"></canvas>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <div class="mono-label">// QUICK LOOKS — one click</div>
+            </div>
+            <div class="preset-grid" id="presetGrid"></div>
+          </div>
+          <div class="lighting-grid">
+            <div class="panel">
+              <div class="mono-label">// EFFECT</div>
+              <p class="hint">Pick an effect. <span class="tag tag-cyan">REACTS TO KEYS</span> effects light up when you type.</p>
+              <div class="effect-list" id="effectList"></div>
+            </div>
+            <div class="panel controls">
+              <div class="mono-label">// ADJUST</div>
+              <div class="ctl" title="How bright the keyboard is">
+                <div class="ctl-row"><label for="brightSlider">Brightness</label><span class="val" id="brightVal">0%</span></div>
+                <input type="range" id="brightSlider" min="0" max="255" />
+              </div>
+              <div class="ctl" id="speedCtl" title="How fast the effect animates">
+                <div class="ctl-row"><label for="speedSlider">Speed</label><span class="val" id="speedVal">0%</span></div>
+                <input type="range" id="speedSlider" min="0" max="255" />
+              </div>
+              <div class="ctl" id="colorCtl">
+                <div class="ctl-row"><label>Colour</label><span class="val" id="hueSatVal"></span></div>
+                <div class="picker">
+                  <canvas id="wheel" width="300" height="300" title="Click or drag to pick a colour (edge = vivid, centre = white)"></canvas>
+                  <div class="picker-side">
+                    <div class="color-preview" id="colorPreview" title="Current colour"></div>
+                    <div class="hex-wrap" title="Type a hex colour code, e.g. FF003C"><span>#</span><input id="hexInput" maxlength="7" spellcheck="false" /></div>
+                    <div class="swatches" id="swatches"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- EFFECTS STUDIO -->
+      <section class="page" id="page-effects">
+        <header class="page-head">
+          <div>
+            <div class="mono-label">// 03 EFFECTS STUDIO</div>
+            <h1 class="page-title" data-text="Effects Studio">Effects Studio</h1>
+            <p class="sub">Live effects run in this app and stream to your keyboard. Press Stop to get your previous lighting back.</p>
+          </div>
+        </header>
+        <div class="needs-device" data-empty="Plug in your keyboard to use live effects.">
+          <div class="fx-grid">
+            <div class="panel fx-card" data-fx="audio">
+              <div class="fx-top"><span class="fx-icon" data-icon="music"></span><div><h3>Music Visualizer</h3><p>Lights pulse with whatever your PC is playing.</p></div></div>
+              <canvas class="fx-viz" id="audioViz" width="480" height="90"></canvas>
+              <div class="ctl" title="Higher = reacts to quieter sound"><div class="ctl-row"><label>Sensitivity</label><span class="val" id="audioSensVal"></span></div><input type="range" id="audioSens" min="20" max="300" value="100" /></div>
+              <div class="ctl" title="How much the colour moves with the beat"><div class="ctl-row"><label>Colour shift</label><span class="val" id="audioHueVal"></span></div><input type="range" id="audioHue" min="0" max="128" value="40" /></div>
+              <label class="switch-label perkey-only hidden" title="Only on keyboards with per-key RGB"><input type="checkbox" id="audioPerKey" class="switch" /> Per-key spectrum</label>
+              <button class="hud-btn primary fx-toggle" data-fx="audio" title="Start or stop the music visualizer"><span data-icon="play"></span>Start</button>
+            </div>
+            <div class="panel fx-card" data-fx="screen">
+              <div class="fx-top"><span class="fx-icon" data-icon="monitor"></span><div><h3>Screen Colour Sync</h3><p>Keyboard matches the main colour on your screen.</p></div></div>
+              <div class="fx-swatch" id="screenSwatch"></div>
+              <div class="ctl" title="Make the colour more vivid"><div class="ctl-row"><label>Colour boost</label><span class="val" id="screenSatVal"></span></div><input type="range" id="screenSat" min="100" max="250" value="140" /></div>
+              <div class="ctl" title="Higher = slower, smoother colour changes"><div class="ctl-row"><label>Smoothing</label><span class="val" id="screenSmoothVal"></span></div><input type="range" id="screenSmooth" min="0" max="95" value="60" /></div>
+              <button class="hud-btn primary fx-toggle" data-fx="screen" title="Start or stop screen colour sync"><span data-icon="play"></span>Start</button>
+            </div>
+            <div class="panel fx-card" data-fx="cpu">
+              <div class="fx-top"><span class="fx-icon" data-icon="cpu"></span><div><h3>CPU Load Meter</h3><p>Green when your PC is relaxed, red when it is working hard.</p></div></div>
+              <div class="cpu-meter" title="Current CPU usage"><div class="cpu-bar" id="cpuBar"></div><span id="cpuVal">0%</span></div>
+              <div class="ctl" title="Higher = steadier colour"><div class="ctl-row"><label>Smoothing</label><span class="val" id="cpuSmoothVal"></span></div><input type="range" id="cpuSmooth" min="0" max="95" value="70" /></div>
+              <button class="hud-btn primary fx-toggle" data-fx="cpu" title="Start or stop the CPU meter"><span data-icon="play"></span>Start</button>
+            </div>
+            <div class="panel fx-card" data-fx="focus">
+              <div class="fx-top"><span class="fx-icon" data-icon="clock"></span><div><h3>Focus Timer</h3><p>Colour drifts from cyan to red as time runs out, then flashes.</p></div></div>
+              <div class="focus-clock" id="focusClock">25:00</div>
+              <div class="ctl" title="Length of one focus session"><div class="ctl-row"><label>Minutes</label><span class="val" id="focusMinVal"></span></div><input type="range" id="focusMin" min="1" max="90" value="25" /></div>
+              <button class="hud-btn primary fx-toggle" data-fx="focus" title="Start or stop the focus timer"><span data-icon="play"></span>Start</button>
+            </div>
+          </div>
+          <div class="panel fx-footer">
+            <div class="ctl grow" title="How many times per second live effects update the keyboard">
+              <div class="ctl-row"><label>Update rate</label><span class="val" id="fxRateVal"></span></div>
+              <input type="range" id="fxRate" min="10" max="30" />
+            </div>
+            <p class="hint">Live effects use the "Sync all keyboards" switch at the top to decide whether they drive every keyboard or just the selected one. Nothing is written to keyboard memory.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- PROFILES -->
+      <section class="page" id="page-profiles">
+        <header class="page-head">
+          <div>
+            <div class="mono-label">// 04 PROFILES</div>
+            <h1 class="page-title" data-text="Profiles">Profiles</h1>
+            <p class="sub">A profile remembers the current lighting of every connected keyboard.</p>
+          </div>
+          <div class="head-actions">
+            <button class="hud-btn" id="importBtn" title="Load profiles from a .json file"><span data-icon="upload"></span>Import</button>
+            <button class="hud-btn" id="exportAllBtn" title="Save all profiles to a .json file"><span data-icon="download"></span>Export all</button>
+          </div>
+        </header>
+        <div class="panel new-profile">
+          <input id="newProfileName" class="input" placeholder="Name this look, e.g. Gaming" maxlength="60" title="Name for the new profile" />
+          <button class="hud-btn primary" id="newProfileBtn" title="Save the lighting you have right now as a profile"><span data-icon="plus"></span>Save current lighting as profile</button>
+        </div>
+        <div class="profile-list" id="profileList"></div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <div class="mono-label">// PER-APP AUTO SWITCH</div>
+              <p class="hint">When a program comes to the front, its profile is applied. Other programs use the default profile.</p>
+            </div>
+            <label class="switch-label" title="Turn automatic switching on or off"><input type="checkbox" id="autoSwitch" class="switch" /> On</label>
+          </div>
+          <div class="form-row">
+            <label>Default profile</label>
+            <select id="defaultProfile" class="input" title="Profile used when no rule matches"></select>
+          </div>
+          <div class="rules" id="rulesList"></div>
+          <div class="form-row">
+            <input id="ruleProcess" class="input" placeholder="Program name, e.g. cs2 or chrome.exe" title="The program's process name" />
+            <select id="ruleProfile" class="input" title="Profile to use for that program"></select>
+            <button class="hud-btn" id="addRuleBtn" title="Add this rule"><span data-icon="plus"></span>Add rule</button>
+          </div>
+          <div class="recent-apps">
+            <span class="hint">Recently used programs (click to fill in):</span>
+            <div class="chips" id="recentApps"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SETTINGS -->
+      <section class="page" id="page-settings">
+        <header class="page-head">
+          <div>
+            <div class="mono-label">// 05 SETTINGS</div>
+            <h1 class="page-title" data-text="Settings">Settings</h1>
+            <p class="sub">Everything here saves automatically.</p>
+          </div>
+          <div class="head-actions">
+            <button class="hud-btn" id="tourBtn" title="Show the 4-step introduction again"><span data-icon="info"></span>Show tour</button>
+          </div>
+        </header>
+        <div class="settings-grid">
+          <div class="panel">
+            <div class="mono-label">// GENERAL</div>
+            <label class="setting" title="Closing the window keeps the app running in the system tray"><div><b>Close to tray</b><span>Keep running next to the clock when you close the window.</span></div><input type="checkbox" class="switch" data-setting="closeToTray" /></label>
+            <label class="setting" title="Launch automatically when you sign in to Windows"><div><b>Start with Windows</b><span>Starts in the background when you sign in.</span></div><input type="checkbox" class="switch" data-setting="startWithWindows" /></label>
+            <label class="setting" title="Open hidden in the tray"><div><b>Start minimized</b><span>Open straight to the tray.</span></div><input type="checkbox" class="switch" data-setting="startMinimized" /></label>
+            <label class="setting" title="Turn off animations and glow in this window (keyboard lighting is unaffected)"><div><b>Reduce effects</b><span>Calmer interface: fewer animations, no glow.</span></div><input type="checkbox" class="switch" data-setting="reduceEffects" /></label>
+          </div>
+          <div class="panel">
+            <div class="mono-label">// POWER &amp; IDLE</div>
+            <label class="setting" title="Lights go off on lock or sleep and come back on unlock"><div><b>Lights off when PC is locked</b><span>Comes back on when you unlock.</span></div><input type="checkbox" class="switch" data-setting="offOnLock" /></label>
+            <label class="setting" title="Minutes without mouse/keyboard input before lights turn off; 0 = never"><div><b>Lights off when idle</b><span>Minutes without input (0 = never).</span></div><input type="number" class="input num" min="0" max="240" data-setting="idleMinutes" /></label>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <div class="mono-label">// DAY / NIGHT SCHEDULE</div>
+              <label class="switch-label" title="Change lighting automatically by time of day"><input type="checkbox" class="switch" data-setting="schedule.enabled" /> On</label>
+            </div>
+            <div class="form-grid">
+              <label title="When day mode starts">Day starts<input type="time" class="input" data-setting="schedule.dayStart" /></label>
+              <label title="When night mode starts">Night starts<input type="time" class="input" data-setting="schedule.nightStart" /></label>
+              <label title="Profile for daytime (optional)">Day profile<select class="input profile-select" data-setting="schedule.dayProfileId"></select></label>
+              <label title="Profile for night (optional). If none, brightness is dimmed instead.">Night profile<select class="input profile-select" data-setting="schedule.nightProfileId"></select></label>
+              <label title="If no night profile is chosen, brightness is reduced to this percent">Night brightness %<input type="number" min="0" max="100" class="input num" data-setting="schedule.nightBrightness" /></label>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <div class="mono-label">// GLOBAL HOTKEYS</div>
+              <label class="switch-label" title="Enable keyboard shortcuts that work in any app"><input type="checkbox" class="switch" data-setting="hotkeysEnabled" /> On</label>
+            </div>
+            <div class="hotkeys" id="hotkeyList"></div>
+            <p class="hint">Click a shortcut, then press the new key combination. Esc cancels, Backspace clears.</p>
+          </div>
+          <div class="panel">
+            <div class="mono-label">// ABOUT</div>
+            <div class="about" id="aboutBox"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <div class="modal-back hidden" id="modalBack"><div class="modal" id="modal"></div></div>
+  <div class="palette-back hidden" id="paletteBack">
+    <div class="palette">
+      <input id="paletteInput" class="input" placeholder="Type to search actions, profiles, effects, looks..." spellcheck="false" />
+      <div class="palette-list" id="paletteList"></div>
+      <div class="palette-foot mono-label">ENTER run · ARROWS move · ESC close</div>
+    </div>
+  </div>
+  <div class="tour hidden" id="tour">
+    <div class="tour-card">
+      <div class="mono-label" id="tourStep">STEP 1 / 4</div>
+      <h2 id="tourTitle"></h2>
+      <p id="tourText"></p>
+      <div class="tour-actions">
+        <button class="hud-btn ghost" id="tourSkip" title="Close the tour">Skip tour</button>
+        <button class="hud-btn primary" id="tourNext" title="Next step">Next</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="icons.js"></script>
+  <script src="color.js"></script>
+  <script src="preview.js"></script>
+  <script src="softfx.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

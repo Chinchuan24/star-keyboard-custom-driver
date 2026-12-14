@@ -1,0 +1,56 @@
+{
+  "name": "star-keyboard-custom-driver",
+  "version": "1.0.0",
+  "description": "Star Keyboard Driver - RGB lighting control for your keyboards",
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "node scripts/dev.js",
+    "icons": "node scripts/make-icon.js",
+    "check": "node scripts/check.js",
+    "dist": "electron-builder --win portable"
+  },
+  "keywords": [],
+  "author": "Star Keyboard Driver",
+  "license": "MIT",
+  "type": "commonjs",
+  "dependencies": {
+    "node-hid": "^3.4.0"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  },
+  "productName": "Star Keyboard Driver",
+  "build": {
+    "appId": "com.keyglow.app",
+    "productName": "Star Keyboard Driver",
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png"
+    },
+    "portable": {
+      "artifactName": "StarKeyboardDriver-${version}-portable.exe"
+    },
+    "npmRebuild": true,
+    "asarUnpack": [
+      "node_modules/node-hid/**/*"
+    ]
+  }
+}
