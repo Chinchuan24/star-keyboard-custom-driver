@@ -1,11 +1,11 @@
 'use strict';
-const slowFastAt = {};
 const {
   app, BrowserWindow, ipcMain, Tray, Menu, globalShortcut, powerMonitor, dialog,
   session, desktopCapturer, nativeImage,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const fsp = fs.promises;
 const os = require('os');
 const crypto = require('crypto');
 const { DeviceManager, sanitizeState } = require('./deviceManager');
@@ -32,9 +32,10 @@ let tray = null;
 let stores = null;
 let quitting = false;
 let activeProfileId = null;
-let lightsOff = null; // { reason, saved: { [deviceId]: state } }
+let lightsOff = null; // { reason } - while set, brightness is forced to 0 on every keyboard (temporary state)
 const dm = new DeviceManager();
 const fg = new ForegroundWatcher();
+const slowFastAt = {};
 
 // ---------------- helpers ----------------
 const settings = () => stores.settings.data;
@@ -45,6 +46,99 @@ function send(channel, payload) {
 }
 function toast(type, msg) {
   send('toast', { type, msg });
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function withTimeout(p, ms) {
+  let t;
+  return Promise.race([Promise.resolve(p).finally(() => clearTimeout(t)), new Promise((_, rej) => { t = setTimeout(() => rej(new Error('timeout')), ms); })]);
+}
+function debounced(fn, ms) {
+  let t = null;
+  return () => { if (t) return; t = setTimeout(() => { t = null; fn(); }, ms); };
+}
+
+// ---------------- base state + auto-save ----------------
+// "base" = the lighting the USER last chose for each keyboard (main-process source of truth).
+// Software effects (setStateFast / per-key streaming), the focus timer, idle/lock "lights off" and
+// the audio/screen/CPU effects only touch the keyboard's RAM; they never change base and are never saved.
+const STATE_ORDER = ['effect', 'brightness', 'speed', 'hue', 'sat'];
+const base = new Map();        // deviceId -> user-chosen state
+const savedKey = new Map();    // deviceId -> stateKey of what is believed to be in keyboard memory
+const wantSave = new Set();    // deviceIds with a user-initiated change awaiting auto-save
+const autosaveTimers = new Map();
+const lastSaveAt = new Map();
+const perKeyUsed = new Set();
+const AUTOSAVE_DELAY = 1500;
+const AUTOSAVE_MIN_GAP = 4000; // flash/EEPROM wear limiter: at most one auto-save per keyboard per 4 s
+let fxRunning = null;          // software effect kind reported by the renderer
+let lastFastAt = 0;
+let fastBlockedUntil = 0;
+let shuttingDown = false;
+let lastSavedNotice = 0;
+
+function stateKey(s) {
+  const c = sanitizeState(s);
+  return STATE_ORDER.map((k) => (c[k] === undefined ? '' : c[k])).join(',');
+}
+// keys where the keyboard (as tracked in RAM) differs from the user's chosen state
+function diffFromBase(rec) {
+  const b = base.get(rec.id) || {};
+  const out = {};
+  for (const k of STATE_ORDER) if (b[k] !== undefined && b[k] !== rec.state[k]) out[k] = b[k];
+  return out;
+}
+function canSave(rec) {
+  return !!(rec && rec.info && rec.info.capabilities && rec.info.capabilities.save);
+}
+function initBase(d) {
+  base.set(d.id, sanitizeState(d.state));
+  savedKey.set(d.id, stateKey(d.state)); // what the keyboard reported on connect is what it has stored
+  wantSave.delete(d.id);
+}
+function dropBase(id) {
+  base.delete(id); savedKey.delete(id); wantSave.delete(id); lastSaveAt.delete(id); perKeyUsed.delete(id);
+  clearTimeout(autosaveTimers.get(id)); autosaveTimers.delete(id);
+}
+// Record a lighting change as the user's choice. persist=false for automatic changes (per-app profile, schedule).
+function userChanged(id, partial, persist = true) {
+  base.set(id, { ...(base.get(id) || {}), ...sanitizeState(partial) });
+  if (persist) { wantSave.add(id); scheduleAutosave(id); }
+}
+function scheduleAutosave(id, delay = AUTOSAVE_DELAY) {
+  clearTimeout(autosaveTimers.get(id));
+  autosaveTimers.delete(id);
+  if (shuttingDown || !settings().autoSave || !wantSave.has(id)) return;
+  const rec = dm.get(id);
+  if (!rec || !canSave(rec)) { wantSave.delete(id); return; }
+  if (stateKey(base.get(id)) === savedKey.get(id)) { wantSave.delete(id); return; } // nothing changed since last save
+  autosaveTimers.set(id, setTimeout(() => runAutosave(id).catch(() => {}), delay));
+}
+function rearmAutosave() {
+  for (const id of wantSave) scheduleAutosave(id);
+}
+async function runAutosave(id) {
+  autosaveTimers.delete(id);
+  const rec = dm.get(id);
+  if (shuttingDown || !rec || !wantSave.has(id) || !settings().autoSave) return;
+  // never persist a temporary state: software effect running, lights forced off, slider still being dragged
+  if (fxRunning || lightsOff) return; // re-armed when the effect stops / lights come back
+  if (Date.now() - lastFastAt < 900) return scheduleAutosave(id, AUTOSAVE_DELAY);
+  const gap = Date.now() - (lastSaveAt.get(id) || 0);
+  if (gap < AUTOSAVE_MIN_GAP) return scheduleAutosave(id, AUTOSAVE_MIN_GAP - gap);
+  const key = stateKey(base.get(id));
+  if (key === savedKey.get(id)) { wantSave.delete(id); return; }
+  try {
+    await dm.call(id, 'save');
+    savedKey.set(id, key);
+    lastSaveAt.set(id, Date.now());
+    console.log(`[KeyGlow] auto-saved lighting to keyboard ${id}`);
+    if (stateKey(base.get(id)) === key) wantSave.delete(id);
+    else scheduleAutosave(id);
+    const now = Date.now();
+    if (now - lastSavedNotice > 8000) { lastSavedNotice = now; send('saved', { id, auto: true }); }
+  } catch (e) {
+    console.error('[KeyGlow] auto-save failed:', e.message);
+  }
 }
 
 function createWindow() {
@@ -74,6 +168,8 @@ function createWindow() {
   win.once('ready-to-show', () => {
     if (!startHidden) win.show();
   });
+  // Windows shutdown / restart / log off: put the keyboards back as fast as possible
+  win.on('session-end', () => { quitting = true; shutdownDevices(); });
   win.on('close', (e) => {
     if (!quitting && settings().closeToTray && tray) {
       e.preventDefault();
@@ -151,7 +247,7 @@ function refreshTrayMenu() {
     { label: 'Profiles', submenu: profItems },
     { label: lightsOff ? 'Turn lights on' : 'Turn lights off', click: () => toggleLights('manual') },
     { type: 'separator' },
-    { label: 'Quit', click: () => { quitting = true; app.quit(); } },
+    { label: 'Quit', click: () => quitApp() },
   ]);
   tray.setContextMenu(menu);
 }
@@ -161,23 +257,23 @@ function connected() {
   return dm.all();
 }
 
+// Lights off/on is a temporary override: base (the user's lighting) is never touched, so turning
+// lights on (or quitting) always restores exactly what the user chose. Writes are queued, not awaited.
 async function setLightsOff(off, reason) {
   if (off) {
     if (lightsOff) return;
-    const saved = {};
-    for (const rec of connected()) saved[rec.id] = { ...rec.state };
-    lightsOff = { reason, saved };
+    lightsOff = { reason };
     send('lights:changed', { off: true, reason });
-    await Promise.all(connected().map((rec) => dm.setState(rec.id, { brightness: 0 }).catch(() => {})));
+    for (const rec of connected()) dm.setState(rec.id, { brightness: 0 }).catch(() => {});
   } else {
     if (!lightsOff) return;
-    const { saved } = lightsOff;
     lightsOff = null;
-    await Promise.all(connected().map((rec) => {
-      const st = saved[rec.id];
-      return st ? dm.setState(rec.id, st).catch(() => {}) : null;
-    }));
+    for (const rec of connected()) {
+      const st = diffFromBase(rec);
+      if (Object.keys(st).length) dm.setState(rec.id, st).catch(() => {});
+    }
     send('lights:changed', { off: false, reason });
+    rearmAutosave();
   }
   refreshTrayMenu();
 }
@@ -186,26 +282,32 @@ function toggleLights(reason) {
   return setLightsOff(!lightsOff, reason);
 }
 
-async function stepBrightness(dir) {
-  if (lightsOff) await setLightsOff(false, 'hotkey');
+function stepBrightness(dir) {
+  if (lightsOff) setLightsOff(false, 'hotkey');
   for (const rec of connected()) {
     const cap = (rec.info.capabilities && rec.info.capabilities.brightness) || { min: 0, max: 255 };
     const step = Math.max(1, Math.round((cap.max - cap.min) / 10));
-    const cur = rec.state.brightness != null ? rec.state.brightness : cap.max;
+    const b = base.get(rec.id) || {};
+    const cur = b.brightness != null ? b.brightness : rec.state.brightness != null ? rec.state.brightness : cap.max;
     const next = Math.max(cap.min, Math.min(cap.max, cur + dir * step));
-    dm.setState(rec.id, { brightness: next }).catch(() => {});
+    userChanged(rec.id, { brightness: next });
+    dm.setState(rec.id, diffFromBase(rec)).catch(() => {});
   }
 }
 
 function nextEffect() {
+  if (lightsOff) setLightsOff(false, 'hotkey');
+  send('fx:stop', { restore: false });
+  fastBlockedUntil = Date.now() + 250; // drop frames of the effect that is being stopped
   for (const rec of connected()) {
     const effects = ((rec.info.capabilities && rec.info.capabilities.effects) || []).filter((e) => !/^off$/i.test(e.name));
     if (!effects.length) continue;
-    const idx = effects.findIndex((e) => e.id === rec.state.effect);
+    const cur = (base.get(rec.id) || {}).effect !== undefined ? base.get(rec.id).effect : rec.state.effect;
+    const idx = effects.findIndex((e) => e.id === cur);
     const nxt = effects[(idx + 1) % effects.length];
-    dm.setState(rec.id, { effect: nxt.id }).catch(() => {});
+    userChanged(rec.id, { effect: nxt.id });
+    dm.setState(rec.id, diffFromBase(rec)).catch(() => {});
   }
-  send('fx:stop', { restore: false });
 }
 
 // ---------------- profiles ----------------
@@ -215,7 +317,8 @@ function newId() {
 
 function snapshotLighting() {
   const lighting = {};
-  for (const rec of connected()) lighting[rec.key] = { ...rec.state };
+  // a profile captures the user's lighting, not a temporary effect / lights-off state
+  for (const rec of connected()) lighting[rec.key] = { ...rec.state, ...(base.get(rec.id) || {}) };
   return lighting;
 }
 
@@ -223,7 +326,9 @@ async function applyProfile(id, reason = 'manual') {
   const p = profiles().find((x) => x.id === id);
   if (!p) throw new Error('Profile not found');
   send('fx:stop', { restore: false });
+  fastBlockedUntil = Date.now() + 250; // drop frames of a software effect that is being stopped
   if (lightsOff && reason !== 'auto' && reason !== 'schedule') await setLightsOff(false, 'profile');
+  const persist = reason === 'manual' || reason === 'tray'; // per-app / schedule switches are not written to keyboard memory
   let applied = 0;
   for (const rec of connected()) {
     let st = p.lighting && p.lighting[rec.key];
@@ -233,8 +338,8 @@ async function applyProfile(id, reason = 'manual') {
     }
     if (!st) continue;
     applied++;
-    if (lightsOff) lightsOff.saved[rec.id] = { ...rec.state, ...sanitizeState(st) };
-    else dm.setState(rec.id, st).catch(() => {});
+    userChanged(rec.id, st, persist);
+    if (!lightsOff) dm.setState(rec.id, st).catch(() => {});
   }
   activeProfileId = id;
   send('profile:active', { id, reason, applied });
@@ -296,11 +401,16 @@ function registerHotkeys() {
 
 // ---------------- lock / idle ----------------
 let idleTimer = null;
+let screenLocked = false;
 function startPowerWatch() {
-  powerMonitor.on('lock-screen', () => { if (settings().offOnLock) setLightsOff(true, 'lock'); });
-  powerMonitor.on('unlock-screen', () => { if (lightsOff && lightsOff.reason === 'lock') setLightsOff(false, 'unlock'); });
+  powerMonitor.on('lock-screen', () => { screenLocked = true; if (settings().offOnLock) setLightsOff(true, 'lock'); });
+  powerMonitor.on('unlock-screen', () => { screenLocked = false; if (lightsOff && lightsOff.reason === 'lock') setLightsOff(false, 'unlock'); });
   powerMonitor.on('suspend', () => { if (settings().offOnLock) setLightsOff(true, 'lock'); });
-  powerMonitor.on('resume', () => setTimeout(() => dm.poll(), 1500));
+  powerMonitor.on('resume', () => {
+    setTimeout(() => dm.poll(), 1500);
+    // woke up without a lock screen: nothing will fire "unlock", so bring the lights back
+    setTimeout(() => { if (lightsOff && lightsOff.reason === 'lock' && !screenLocked) setLightsOff(false, 'resume'); }, 2500);
+  });
   idleTimer = setInterval(() => {
     const mins = Number(settings().idleMinutes) || 0;
     let idle = 0;
@@ -346,9 +456,13 @@ async function checkSchedule() {
     preDim = {};
     for (const rec of connected()) {
       const max = (rec.info.capabilities.brightness || { max: 255 }).max;
-      preDim[rec.id] = rec.state.brightness;
+      const cur = (base.get(rec.id) || {}).brightness != null ? base.get(rec.id).brightness : rec.state.brightness;
+      preDim[rec.id] = cur;
       const target = Math.round((max * pctv) / 100);
-      if (rec.state.brightness == null || rec.state.brightness > target) dm.setState(rec.id, { brightness: target }).catch(() => {});
+      if (cur == null || cur > target) {
+        userChanged(rec.id, { brightness: target }, false); // automatic: kept as base for quit/restore, never auto-saved
+        if (!lightsOff) dm.setState(rec.id, { brightness: target }).catch(() => {});
+      }
     }
     toast('info', `Night schedule: brightness dimmed to ${pctv}%`);
   } else if (preDim) {
@@ -357,7 +471,10 @@ async function checkSchedule() {
 }
 function restoreDim() {
   for (const rec of connected()) {
-    if (preDim && preDim[rec.id] != null) dm.setState(rec.id, { brightness: preDim[rec.id] }).catch(() => {});
+    if (preDim && preDim[rec.id] != null) {
+      userChanged(rec.id, { brightness: preDim[rec.id] }, false);
+      if (!lightsOff) dm.setState(rec.id, { brightness: preDim[rec.id] }).catch(() => {});
+    }
   }
   preDim = null;
 }
@@ -416,14 +533,22 @@ function setupIpc() {
   handle('devices:list', () => dm.list());
   handle('devices:rescan', async () => { dm.failed.clear(); await dm.poll(); return dm.list(); });
   handle('device:getState', (id) => dm.refreshState(id));
-  handle('device:setState', async (id, partial) => {
-    if (lightsOff) await setLightsOff(false, 'user');
-    const r = await dm.setState(id, partial, { silent: true });
-    if (r && r.ok === false) throw new Error(r.error);
+  // User-initiated change. Replies immediately (optimistic): the renderer never waits for the keyboard.
+  // Write failures surface through dm's own error toasts.
+  handle('device:setState', (id, partial) => {
+    const rec = dm.get(id);
+    if (!rec) throw new Error('Device not connected');
+    if (lightsOff) setLightsOff(false, 'user');
+    userChanged(id, partial);
+    dm.setState(id, partial, { silent: true }).then((r) => {
+      if (r && r.ok === false) toast('error', `${(rec.info && rec.info.name) || 'Keyboard'}: ${r.error}`);
+    }).catch(() => {});
     return true;
   });
+  // Streamed, temporary updates (software effects, slider drags). Never auto-saved, never change base.
   ipcMain.on('device:setStateFast', (_e, id, partial) => {
-    if (lightsOff) return;
+    if (lightsOff || shuttingDown || Date.now() < fastBlockedUntil) return;
+    lastFastAt = Date.now();
     // Boards whose set-effect command writes to flash opt out of streamed updates:
     // allow at most ~3 writes/s so slider drags still work but software effects can't wear the flash.
     const rec = dm.get(id);
@@ -436,21 +561,36 @@ function setupIpc() {
     dm.setState(id, partial, { silent: true }).catch(() => {});
   });
   ipcMain.on('device:setPerKeyFast', (_e, id, colors) => {
-    if (lightsOff) return;
+    if (lightsOff || shuttingDown || Date.now() < fastBlockedUntil) return;
+    perKeyUsed.add(id);
     dm.setPerKey(id, colors);
+  });
+  ipcMain.on('fx:state', (_e, kind) => {
+    const was = fxRunning;
+    fxRunning = kind || null;
+    if (was && !fxRunning) rearmAutosave();
   });
   handle('device:save', async (id) => {
     const rec = dm.get(id);
     if (!rec) throw new Error('Device not connected');
     if (!rec.info.capabilities || !rec.info.capabilities.save) throw new Error('This keyboard does not support saving');
+    clearTimeout(autosaveTimers.get(id)); autosaveTimers.delete(id);
     await dm.call(id, 'save');
+    if (!fxRunning && !lightsOff) {
+      savedKey.set(id, stateKey(base.get(id) || rec.state));
+      lastSaveAt.set(id, Date.now());
+      wantSave.delete(id);
+    }
     return true;
   });
-  handle('device:reset', async (id) => {
+  handle('device:reset', (id) => {
     const rec = dm.get(id);
     if (!rec) throw new Error('Device not connected');
     if (!rec.initialState) throw new Error('No initial state recorded');
-    await dm.setState(id, rec.initialState);
+    if (lightsOff) setLightsOff(false, 'user');
+    fastBlockedUntil = Date.now() + 250;
+    userChanged(id, rec.initialState);
+    dm.setState(id, rec.initialState).catch(() => {});
     return { ...rec.state };
   });
 
@@ -458,12 +598,25 @@ function setupIpc() {
   handle('settings:set', (patch) => {
     const before = JSON.stringify(settings().hotkeys) + settings().hotkeysEnabled;
     const prevLogin = settings().startWithWindows;
+    const prevAuto = settings().autoSave;
     stores.settings.data = deepMerge(settings(), patch || {});
     if (patch && Array.isArray(patch.appRules)) stores.settings.data.appRules = patch.appRules;
     stores.settings.save();
     let failedHotkeys = [];
     if (JSON.stringify(settings().hotkeys) + settings().hotkeysEnabled !== before) failedHotkeys = registerHotkeys();
     if (settings().startWithWindows !== prevLogin) applyLoginItem();
+    if (settings().autoSave !== prevAuto) {
+      if (settings().autoSave) {
+        // switched on: anything chosen since is now worth persisting
+        for (const rec of connected()) {
+          if (canSave(rec) && stateKey(base.get(rec.id)) !== savedKey.get(rec.id)) wantSave.add(rec.id);
+        }
+        rearmAutosave();
+      } else {
+        for (const t of autosaveTimers.values()) clearTimeout(t);
+        autosaveTimers.clear();
+      }
+    }
     syncForegroundWatcher();
     if (patch && patch.schedule) { schedulePhase = null; checkSchedule().catch(() => {}); }
     return { settings: settings(), failedHotkeys };
@@ -523,7 +676,7 @@ function setupIpc() {
       filters: [{ name: 'KeyGlow profiles', extensions: ['json'] }],
     });
     if (r.canceled || !r.filePath) return null;
-    fs.writeFileSync(r.filePath, JSON.stringify({ app: 'KeyGlow', format: 1, profiles: list }, null, 2));
+    await fsp.writeFile(r.filePath, JSON.stringify({ app: 'KeyGlow', format: 1, profiles: list }, null, 2));
     return r.filePath;
   });
   handle('profiles:import', async () => {
@@ -535,7 +688,7 @@ function setupIpc() {
     if (r.canceled || !r.filePaths.length) return 0;
     let parsed;
     try {
-      parsed = JSON.parse(fs.readFileSync(r.filePaths[0], 'utf8'));
+      parsed = JSON.parse(await fsp.readFile(r.filePaths[0], 'utf8'));
     } catch (e) {
       throw new Error(`Not a valid JSON file: ${e.message}`);
     }
@@ -583,12 +736,15 @@ app.whenReady().then(() => {
 
   setupIpc();
   dm.loadDrivers();
-  dm.on('changed', () => { send('devices:changed', dm.list()); refreshTrayMenu(); });
+  // 'changed' can fire in bursts (errors, hot-plug): coalesce UI/tray updates
+  const pushDevices = debounced(() => { send('devices:changed', dm.list()); refreshTrayMenu(); }, 80);
+  dm.on('changed', pushDevices);
   dm.on('connected', (d) => {
+    initBase(d); // startup/hot-plug: adopt what the keyboard reports, never overwrite it
     toast('success', `${d.name} connected`);
     if (lightsOff) dm.setState(d.id, { brightness: 0 }).catch(() => {});
   });
-  dm.on('disconnected', (d) => toast('warn', `${d.name || 'Keyboard'} disconnected`));
+  dm.on('disconnected', (d) => { dropBase(d.id); toast('warn', `${d.name || 'Keyboard'} disconnected`); });
   dm.on('state', (p) => send('device:state', p));
   dm.on('toast', (t) => send('toast', t));
 
@@ -603,24 +759,83 @@ app.whenReady().then(() => {
   startSchedule();
   cpuLoad();
   dm.start(2000);
+  // dev aid (mock mode only): KEYGLOW_SELFTEST_QUIT=<ms> exercises the real quit path
+  if (MOCK && process.env.KEYGLOW_SELFTEST_QUIT) setTimeout(() => quitApp(), Number(process.env.KEYGLOW_SELFTEST_QUIT) || 5000);
 });
+
+// ---------------- quit ----------------
+// Sequence (about 1.5 s worst case, every step time-boxed so an unplugged keyboard cannot hang it):
+//   1. stop accepting streamed effect frames, stop timers
+//   2. per keyboard: put back the user's lighting (undo software effect / lights-off / per-key mode)
+//   3. flush a pending auto-save
+//   4. quit
+let shutdownPromise = null;
+let shutdownDone = false;
+
+async function restoreAndSave(rec) {
+  const id = rec.id;
+  try {
+    // only touch the keyboard if it is not already showing the user's lighting (per-key streaming: always re-send)
+    const st = perKeyUsed.has(id) ? { ...(base.get(id) || {}) } : diffFromBase(rec);
+    if (Object.keys(st).length) await withTimeout(dm.setState(id, st), 800);
+  } catch (e) {
+    console.warn(`[KeyGlow] shutdown: restore failed for ${id}: ${e.message}`);
+  }
+  try {
+    const key = stateKey(base.get(id));
+    if (settings().autoSave && wantSave.has(id) && canSave(rec) && key !== savedKey.get(id)) {
+      await withTimeout(dm.call(id, 'save'), 1000);
+      savedKey.set(id, key);
+      wantSave.delete(id);
+      console.log(`[KeyGlow] shutdown: saved lighting to ${(rec.info && rec.info.name) || id}`);
+    }
+  } catch (e) {
+    console.warn(`[KeyGlow] shutdown: save failed for ${id}: ${e.message}`);
+  }
+}
+
+function shutdownDevices() {
+  if (shutdownPromise) return shutdownPromise;
+  shuttingDown = true;
+  for (const t of autosaveTimers.values()) clearTimeout(t);
+  autosaveTimers.clear();
+  clearInterval(idleTimer);
+  clearInterval(scheduleTimer);
+  fg.stop();
+  send('fx:stop', { restore: false });
+  const t0 = Date.now();
+  shutdownPromise = Promise.race([
+    Promise.all(connected().map((rec) => restoreAndSave(rec))),
+    sleep(1500),
+  ]).catch(() => {}).then(() => { console.log(`[KeyGlow] shutdown: devices settled in ${Date.now() - t0} ms`); });
+  return shutdownPromise;
+}
+
+function quitApp() {
+  quitting = true;
+  app.quit();
+}
 
 app.on('second-instance', () => showWindow());
 app.on('window-all-closed', () => {
-  if (!tray || !settings().closeToTray) { quitting = true; app.quit(); }
+  if (!tray || !settings().closeToTray) quitApp();
 });
-app.on('before-quit', () => { quitting = true; });
-app.on('will-quit', (e) => {
+app.on('before-quit', (e) => {
+  quitting = true;
+  if (shutdownDone) return;
+  e.preventDefault();
+  shutdownDevices()
+    .then(() => Promise.race([dm.stop(), sleep(500)])) // close HID handles (time-boxed)
+    .catch(() => {})
+    .finally(() => { shutdownDone = true; app.quit(); });
+});
+app.on('will-quit', () => {
+  // synchronous cleanup only (an async will-quit cannot be resumed reliably)
   globalShortcut.unregisterAll();
   fg.stop();
   clearInterval(idleTimer);
   clearInterval(scheduleTimer);
   if (stores) { stores.settings.flush(); stores.profiles.flush(); }
-  if (!dm._stopped) {
-    dm._stopped = true;
-    e.preventDefault();
-    Promise.race([dm.stop(), new Promise((r) => setTimeout(r, 1500))]).finally(() => app.quit());
-  }
 });
 
 module.exports = { DEFAULT_SETTINGS };

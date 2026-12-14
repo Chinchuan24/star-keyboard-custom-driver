@@ -15,6 +15,8 @@ try {
 const DRIVER_DIR = path.join(__dirname, 'drivers');
 const STATE_KEYS = ['effect', 'brightness', 'speed', 'hue', 'sat'];
 const MOCK = process.env.KEYGLOW_MOCK === '1';
+const MIN_SCAN_GAP_MS = 5000;       // idle gap between the end of one scan and the next
+const FULL_SCAN_EVERY_MS = 60000;   // periodic full (all-device) scan; others are VID/PID-filtered
 
 function withTimeout(promise, ms, what) {
   let t;
@@ -46,8 +48,16 @@ class DeviceManager extends EventEmitter {
     this.driverLoad = [];       // [{ file, ok, id?, error? }]
     this.devices = new Map();   // path -> record
     this.failed = new Map();    // path -> retryAt timestamp
-    this.pollTimer = null;
-    this.polling = false;
+    this.pollTimer = null;      // next scheduled scan (setTimeout)
+    this.polling = false;       // a scan is running
+    this.scanGapMs = null;      // set by start(); null = no periodic scans
+    this.lastScan = null;       // { full, ms, at } of the last finished scan (diagnostics)
+    this._scanPromise = null;
+    this._nextScan = null;
+    this._seenPairs = new Set(); // "vvvv:pppp" of devices a driver matched
+    this._lastFullScan = 0;
+    this._halted = false;
+    this._errScanTimer = null;
   }
 
   // ---------- driver loading ----------
@@ -86,29 +96,58 @@ class DeviceManager extends EventEmitter {
   }
 
   // ---------- enumeration / hot-plug ----------
-  start(intervalMs = 2000) {
+  // HID enumeration is slow on Windows (a full scan of ~44 interfaces takes 0.2-15 s), so it is
+  // only ever done with HID.devicesAsync() (runs on a libuv worker thread, never blocks the main
+  // thread), never overlaps, and is scheduled `intervalMs` (min 5 s) after the previous scan ends.
+  // Periodic scans are "quick": devicesAsync(vid, pid) for VID/PIDs we know (typically ~60 ms);
+  // a full scan (needed to discover arbitrary VIA boards) runs at start, on poll() and every 60 s.
+  // Unplugs of open devices are detected by the drivers' read/write errors, not by scans.
+  start(intervalMs = 5000) {
     if (hidLoadError) {
       this.emit('toast', { type: 'error', msg: `HID unavailable: ${hidLoadError.message}` });
     }
+    this._halted = false;
+    this.scanGapMs = Math.max(MIN_SCAN_GAP_MS, Number(intervalMs) || 0);
     this.poll();
-    this.pollTimer = setInterval(() => this.poll(), intervalMs);
   }
 
   async stop() {
-    clearInterval(this.pollTimer);
+    this._halted = true;
+    clearTimeout(this.pollTimer);
+    clearTimeout(this._errScanTimer);
     this.pollTimer = null;
+    this._errScanTimer = null;
     const recs = [...this.devices.values()];
     this.devices.clear();
     await Promise.all(recs.map((r) => this._safeClose(r)));
   }
 
-  _enumerate() {
+  // VID/PID pairs worth a quick scan: drivers' optional static knownIds + anything seen this session.
+  _knownPairs() {
+    const set = new Set(this._seenPairs);
+    for (const d of this.drivers) {
+      const ids = Array.isArray(d.Driver.knownIds) ? d.Driver.knownIds : [];
+      for (const [v, p] of ids) set.add(`${hex4(v)}:${hex4(p)}`);
+    }
+    return [...set];
+  }
+
+  // pairs = null -> full scan; otherwise only those "vvvv:pppp" pairs.
+  async _enumerate(pairs = null) {
     let list = [];
     if (HID) {
       try {
-        list = HID.devices();
+        if (!pairs) {
+          list = await HID.devicesAsync();
+        } else {
+          for (const pr of pairs) {
+            const [v, p] = pr.split(':').map((x) => parseInt(x, 16));
+            list = list.concat(await HID.devicesAsync(v, p));
+          }
+        }
       } catch (e) {
-        console.error('[KeyGlow] HID.devices() failed:', e.message);
+        console.error('[KeyGlow] HID.devicesAsync() failed:', e.message);
+        throw e;
       }
     }
     if (MOCK) {
@@ -129,11 +168,60 @@ class DeviceManager extends EventEmitter {
     return null;
   }
 
-  async poll() {
-    if (this.polling) return;
+  // Full rescan now (or right after the scan in flight). Resolves when that scan has finished.
+  poll() {
+    return this._scan(true);
+  }
+
+  // Never overlaps: a request during a scan is coalesced into one follow-up scan.
+  _scan(full) {
+    if (this._scanPromise) {
+      if (!this._nextScan) {
+        const next = { full };
+        next.promise = this._scanPromise.then(() => {
+          this._nextScan = null;
+          return this._runScan(next.full);
+        });
+        this._nextScan = next;
+      } else if (full) {
+        this._nextScan.full = true;
+      }
+      return this._nextScan.promise;
+    }
+    return this._runScan(full);
+  }
+
+  _runScan(full) {
+    clearTimeout(this.pollTimer);
+    this.pollTimer = null;
+    const p = this._doScan(full);
+    this._scanPromise = p;
+    p.then(() => {
+      if (this._scanPromise === p) this._scanPromise = null;
+      if (!this._nextScan) this._scheduleScan();
+    });
+    return p;
+  }
+
+  _scheduleScan() {
+    if (this._halted || this.scanGapMs == null) return;
+    clearTimeout(this.pollTimer);
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = null;
+      const full = !this._seenPairs.size || Date.now() - this._lastFullScan >= FULL_SCAN_EVERY_MS;
+      this._scan(full);
+    }, this.scanGapMs);
+  }
+
+  async _doScan(full) {
     this.polling = true;
+    const t0 = Date.now();
     try {
-      const list = this._enumerate();
+      const pairs = full ? null : this._knownPairs();
+      if (pairs && !pairs.length && !MOCK) return;
+      const list = await this._enumerate(pairs);
+      if (this._halted) return;
+      const inScope = (rec) => !pairs || pairs.includes(rec.pair) || rec.path.startsWith('mock://');
       const seen = new Set();
       const now = Date.now();
       for (const hd of list) {
@@ -141,18 +229,22 @@ class DeviceManager extends EventEmitter {
         const drv = this._matchDriver(hd);
         if (!drv) continue;
         seen.add(hd.path);
+        this._seenPairs.add(`${hex4(hd.vendorId)}:${hex4(hd.productId)}`);
         if (this.devices.has(hd.path)) continue;
         const retryAt = this.failed.get(hd.path);
         if (retryAt && retryAt > now) continue;
+        if (this._halted) return;
         await this._connect(hd, drv);
       }
       for (const [p, rec] of [...this.devices]) {
-        if (!seen.has(p)) await this._disconnect(rec, 'unplugged');
+        if (!seen.has(p) && inScope(rec)) await this._disconnect(rec, 'unplugged');
       }
-      for (const p of [...this.failed.keys()]) if (!seen.has(p)) this.failed.delete(p);
+      if (full) for (const p of [...this.failed.keys()]) if (!seen.has(p)) this.failed.delete(p);
     } catch (e) {
-      console.error('[KeyGlow] poll error:', e);
+      console.error('[KeyGlow] scan error:', e && e.message ? e.message : e);
     } finally {
+      if (full) this._lastFullScan = Date.now();
+      this.lastScan = { full, ms: Date.now() - t0, at: Date.now() };
       this.polling = false;
     }
   }
@@ -164,6 +256,7 @@ class DeviceManager extends EventEmitter {
       path: hd.path,
       driverId: drv.id,
       key: `${drv.id}:${hex4(hd.vendorId)}:${hex4(hd.productId)}`,
+      pair: `${hex4(hd.vendorId)}:${hex4(hd.productId)}`,
       inst: null,
       info: null,
       state: {},
@@ -175,6 +268,8 @@ class DeviceManager extends EventEmitter {
     try {
       inst = new drv.Driver(hd);
       rec.inst = inst;
+      // Drivers that support it report unplug (read/write error) immediately.
+      if ('onDisconnect' in inst) inst.onDisconnect = () => { this._disconnect(rec, 'unplugged'); };
       await withTimeout(inst.open(), 5000, 'open()');
       rec.info = inst.getInfo();
       let st = {};
@@ -200,7 +295,7 @@ class DeviceManager extends EventEmitter {
   }
 
   async _disconnect(rec, reason) {
-    if (!this.devices.has(rec.path)) return;
+    if (this.devices.get(rec.path) !== rec) return;
     this.devices.delete(rec.path);
     rec.pending = null;
     await this._safeClose(rec);
@@ -292,8 +387,11 @@ class DeviceManager extends EventEmitter {
     }
     rec.lastError = msg;
     this.emit('changed');
-    // If it vanished, let the next poll disconnect it promptly.
-    setTimeout(() => this.poll(), 200);
+    // If it vanished, a quick (VID/PID-filtered) scan disconnects it; debounced so a burst of
+    // failing writes costs one scan.
+    if (!this._errScanTimer && !this._halted) {
+      this._errScanTimer = setTimeout(() => { this._errScanTimer = null; this._scan(false); }, 300);
+    }
   }
 
   async call(id, method, ...args) {

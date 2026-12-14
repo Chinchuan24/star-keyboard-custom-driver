@@ -16,7 +16,7 @@ It was made because we could not find working official software for these boards
 - Every lighting effect built into the keyboard, with brightness, speed and colour controls
 - Colour picker with hex input and swatches
 - Live on-screen preview of the keyboard
-- **Save to keyboard** so the look stays after unplugging, and **Undo** to go back
+- Auto-save to the keyboard's own memory, so the look stays after closing the app, plus **Undo** to go back
 
 **One-click looks**
 - A preset gallery (Night City, Neon Rain, Matrix, Ice, Ember and more)
@@ -92,7 +92,7 @@ Close the vendor's software and VIA/web configurators first: only one program ca
 ## Safety
 
 - The drivers only send lighting commands. Bootloader, EEPROM-reset, key-mapping and firmware commands are never sent.
-- Changes are kept in the keyboard's temporary memory until you press **Save to keyboard**.
+- Your lighting changes are saved to the keyboard's own memory automatically (about 1.5 s after the last change), so they stay after you close the app or unplug the keyboard. Temporary effects such as audio sync are never saved. You can turn auto-save off in Settings.
 - This is community software, provided as is, with no warranty.
 
 ## Adding a keyboard

@@ -3,7 +3,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const EVENTS = new Set([
   'devices:changed', 'device:state', 'toast', 'lights:changed', 'profiles:changed',
-  'profile:active', 'nav', 'fx:stop', 'foreground',
+  'profile:active', 'nav', 'fx:stop', 'foreground', 'saved',
 ]);
 
 async function call(channel, ...args) {
@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('keyglow', {
   setState: (id, partial) => call('device:setState', id, partial),
   setStateFast: (id, partial) => ipcRenderer.send('device:setStateFast', id, partial),
   setPerKeyFast: (id, colors) => ipcRenderer.send('device:setPerKeyFast', id, colors),
+  fxState: (kind) => ipcRenderer.send('fx:state', kind || null),
   save: (id) => call('device:save', id),
   reset: (id) => call('device:reset', id),
   getSettings: () => call('settings:get'),

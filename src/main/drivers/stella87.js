@@ -29,6 +29,10 @@
 // advertised after a probe gets a valid reply; otherwise protocol = 'unsupported' and the UI
 // can show "detected, not controllable yet". Call reprobe() (e.g. after the user presses a
 // key on the board) to try again.
+//
+// Cost: open() probes ONCE with a hard 300 ms budget; nothing is ever polled in the background
+// and the probe is only repeated on an explicit reprobe(). All HID I/O is HIDAsync (off the
+// main thread).
 
 let HID = null;
 try { HID = require('node-hid'); } catch (_) { /* resolved lazily in open() */ }
@@ -70,6 +74,9 @@ const REACTIVE = [2, 3, 13, 14, 15];
 const BRIGHT_LEVELS = [null, 0, 49, 97, 143, 191, 255]; // index = device level 1..6
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const OPEN_PROBE_BUDGET_MS = 300;   // total time open() may spend probing
+const REPROBE_BUDGET_MS = 1000;     // explicit reprobe() (user action)
+const CLOSE_TIMEOUT_MS = 1000;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
 function rgbToHs(r, g, b) {
@@ -105,6 +112,8 @@ function hsToRgb(hue, sat) {
 
 class Stella87Driver {
   static id = 'stella87';
+  // Optional hint for the device manager's quick (VID/PID-filtered) scans.
+  static knownIds = [[VID, PID_DONGLE]];
 
   static match(d) {
     if (!d || d.vendorId !== VID) return false;
@@ -135,30 +144,40 @@ class Stella87Driver {
   async open() {
     if (!HID) HID = require('node-hid');
     try {
-      this.hid = HID.HIDAsync ? await HID.HIDAsync.open(this.dev.path) : new HID.HID(this.dev.path);
+      this.hid = await HID.HIDAsync.open(this.dev.path);
     } catch (e) {
       throw new Error(`STELLA87: cannot open receiver HID interface (${e.message})`);
     }
-    if (this.hid.on) this.hid.on('error', () => { this.live = false; });
-    await this.reprobe();
+    this.hid.on('error', () => { this.live = false; });
+    await this._probe(OPEN_PROBE_BUDGET_MS);
   }
 
   async close() {
     const h = this.hid;
     this.hid = null;
     this.live = false;
-    if (h) { try { await h.close(); } catch (_) { /* unplugged */ } }
+    if (!h) return;
+    let t;
+    await Promise.race([
+      Promise.resolve().then(() => h.close()).catch(() => { /* unplugged */ }),
+      new Promise((r) => { t = setTimeout(r, CLOSE_TIMEOUT_MS); }),
+    ]).finally(() => clearTimeout(t));
   }
 
-  // Try to talk to the keyboard through the receiver. Returns true if it answered.
-  async reprobe({ attempts = 2 } = {}) {
-    for (let i = 0; i < attempts; i++) {
-      const info = await this._request(CMD_GET_DEVICE_INFO, 24, { timeout: 400 }).catch(() => null);
-      if (info) {
-        this.devInfo = info;
-        const led = await this._request(CMD_GET_LED_EFFECT, 16, { timeout: 400 }).catch(() => null);
-        if (led) { this.ledBlock = led.slice(0, 16); this.live = true; return true; }
-      }
+  // Explicit re-probe (e.g. after the user presses a key on the board). Returns true if it answered.
+  async reprobe({ budgetMs = REPROBE_BUDGET_MS } = {}) {
+    return this._probe(budgetMs);
+  }
+
+  // One GET_DEVICE_INFO (+ GET_LED_EFFECT if it answered), all within budgetMs, no retries.
+  async _probe(budgetMs) {
+    const deadline = Date.now() + budgetMs;
+    const left = () => deadline - Date.now();
+    const info = await this._request(CMD_GET_DEVICE_INFO, 24, { timeout: Math.max(20, left()), retries: 0, drainMax: 2 }).catch(() => null);
+    if (info && left() > 20) {
+      this.devInfo = info;
+      const led = await this._request(CMD_GET_LED_EFFECT, 16, { timeout: left(), retries: 0, drainMax: 2 }).catch(() => null);
+      if (led) { this.ledBlock = led.slice(0, 16); this.live = true; return true; }
     }
     this.live = false;
     return false;
@@ -301,7 +320,7 @@ class Stella87Driver {
     return run;
   }
 
-  async _transact(cmd, len, { data = null, timeout = 500, retries = 1, noReply = false } = {}) {
+  async _transact(cmd, len, { data = null, timeout = 500, retries = 1, noReply = false, drainMax = 8 } = {}) {
     if (!ALLOWED_CMDS.has(cmd)) throw new Error(`STELLA87: command 0x${cmd.toString(16)} is not allowed`);
     if (!this.hid) throw new Error('STELLA87 is not open');
     const chunk = this.payloadLen - 8;
@@ -312,7 +331,7 @@ class Stella87Driver {
     const report = [0, ...pkt];
 
     for (let attempt = 0; attempt <= retries; attempt++) {
-      await this._drain();
+      await this._drain(drainMax);
       try {
         await this.hid.write(report);
       } catch (e) {
@@ -337,12 +356,11 @@ class Stella87Driver {
   async _read(ms) {
     const h = this.hid;
     if (!h) throw new Error('closed');
-    if (HID.HIDAsync && h instanceof HID.HIDAsync) return h.read(Math.min(ms, 100));
-    return h.readTimeout(Math.min(ms, 100));
+    return h.read(Math.min(ms, 100)); // HIDAsync: runs on a worker thread
   }
 
-  async _drain() {
-    for (let i = 0; i < 8; i++) {
+  async _drain(max = 8) {
+    for (let i = 0; i < max; i++) {
       let r = null;
       try { r = await this._read(1); } catch (_) { return; }
       if (!r || !r.length) return;

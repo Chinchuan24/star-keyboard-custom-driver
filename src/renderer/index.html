@@ -76,7 +76,7 @@
           <div>
             <div class="mono-label">// 02 LIGHTING</div>
             <h1 class="page-title" data-text="Lighting">Lighting</h1>
-            <p class="sub" id="lightingSub">Changes show on your keyboard instantly. Press "Save to keyboard" to keep them after unplugging.</p>
+            <p class="sub" id="lightingSub">Changes show on your keyboard instantly and are kept on it automatically (see Settings). "Save to keyboard" saves right now.</p>
           </div>
           <div class="head-actions">
             <span class="applied" id="appliedFlag">Applied</span>
@@ -204,7 +204,7 @@
               <div class="mono-label">// PER-APP AUTO SWITCH</div>
               <p class="hint">When a program comes to the front, its profile is applied. Other programs use the default profile.</p>
             </div>
-            <label class="switch-label" title="Turn automatic switching on or off"><input type="checkbox" id="autoSwitch" class="switch" /> On</label>
+            <label class="switch-label" title="Turn automatic switching on or off"><input type="checkbox" id="autoSwitch" class="switch" /> <span class="sw-text" data-for="autoSwitch">Off</span></label>
           </div>
           <div class="form-row">
             <label>Default profile</label>
@@ -238,6 +238,7 @@
         <div class="settings-grid">
           <div class="panel">
             <div class="mono-label">// GENERAL</div>
+            <label class="setting" title="Saves your lighting to the keyboard's memory a moment after you change it, so it is still there after closing the app or replugging. Live effects, the focus timer and lights-off are never saved."><div><b>Keep lighting on the keyboard after closing (auto-save)</b><span>Saves your look to the keyboard shortly after you change it.</span></div><input type="checkbox" class="switch" data-setting="autoSave" /></label>
             <label class="setting" title="Closing the window keeps the app running in the system tray"><div><b>Close to tray</b><span>Keep running next to the clock when you close the window.</span></div><input type="checkbox" class="switch" data-setting="closeToTray" /></label>
             <label class="setting" title="Launch automatically when you sign in to Windows"><div><b>Start with Windows</b><span>Starts in the background when you sign in.</span></div><input type="checkbox" class="switch" data-setting="startWithWindows" /></label>
             <label class="setting" title="Open hidden in the tray"><div><b>Start minimized</b><span>Open straight to the tray.</span></div><input type="checkbox" class="switch" data-setting="startMinimized" /></label>
@@ -251,7 +252,7 @@
           <div class="panel">
             <div class="panel-head">
               <div class="mono-label">// DAY / NIGHT SCHEDULE</div>
-              <label class="switch-label" title="Change lighting automatically by time of day"><input type="checkbox" class="switch" data-setting="schedule.enabled" /> On</label>
+              <label class="switch-label" title="Change lighting automatically by time of day"><input type="checkbox" class="switch" data-setting="schedule.enabled" /> <span class="sw-text" data-for-setting="schedule.enabled">Off</span></label>
             </div>
             <div class="form-grid">
               <label title="When day mode starts">Day starts<input type="time" class="input" data-setting="schedule.dayStart" /></label>
@@ -264,7 +265,7 @@
           <div class="panel">
             <div class="panel-head">
               <div class="mono-label">// GLOBAL HOTKEYS</div>
-              <label class="switch-label" title="Enable keyboard shortcuts that work in any app"><input type="checkbox" class="switch" data-setting="hotkeysEnabled" /> On</label>
+              <label class="switch-label" title="Enable keyboard shortcuts that work in any app"><input type="checkbox" class="switch" data-setting="hotkeysEnabled" /> <span class="sw-text" data-for-setting="hotkeysEnabled">Off</span></label>
             </div>
             <div class="hotkeys" id="hotkeyList"></div>
             <p class="hint">Click a shortcut, then press the new key combination. Esc cancels, Backspace clears.</p>

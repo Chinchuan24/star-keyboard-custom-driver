@@ -1,7 +1,8 @@
 'use strict';
-// Foreground-process watcher: one long-lived PowerShell child that queries user32 once a second
+// Foreground-process watcher: one long-lived PowerShell child that queries user32 every 1.5 s (cheap: the process name is only resolved when the pid changes)
 // and prints the foreground process name only when it changes.
 const { spawn } = require('child_process');
+const os = require('os');
 const { EventEmitter } = require('events');
 
 const PS_SCRIPT = `
@@ -15,14 +16,20 @@ public static class KGFg {
 }
 "@
 $last = $null
+$lastPid = [uint32]0
+$n = ''
 while ($true) {
   $h = [KGFg]::GetForegroundWindow()
   $p = [uint32]0
   [void][KGFg]::GetWindowThreadProcessId($h, [ref]$p)
-  $n = ''
-  if ($p -ne 0) { try { $n = (Get-Process -Id $p -ErrorAction Stop).ProcessName } catch { $n = '' } }
-  if ($n -ne $last) { [Console]::Out.WriteLine("FG:" + $n); [Console]::Out.Flush(); $last = $n }
-  Start-Sleep -Milliseconds 1000
+  if ($p -ne $lastPid) {
+    # only look the process name up when the foreground process actually changed
+    $lastPid = $p
+    $n = ''
+    if ($p -ne 0) { try { $n = (Get-Process -Id $p -ErrorAction Stop).ProcessName } catch { $n = '' } }
+    if ($n -ne $last) { [Console]::Out.WriteLine("FG:" + $n); [Console]::Out.Flush(); $last = $n }
+  }
+  Start-Sleep -Milliseconds 1500
 }
 `;
 
@@ -34,6 +41,7 @@ class ForegroundWatcher extends EventEmitter {
     this.recent = [];
     this.wanted = false;
     this.restartTimer = null;
+    this.failures = 0;
   }
 
   start() {
@@ -51,6 +59,9 @@ class ForegroundWatcher extends EventEmitter {
       this.child = null;
       return;
     }
+    const child = this.child;
+    const startedAt = Date.now();
+    try { os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch (_) { /* optional */ }
     let buf = '';
     this.child.stdout.setEncoding('utf8');
     this.child.stdout.on('data', (chunk) => {
@@ -62,12 +73,15 @@ class ForegroundWatcher extends EventEmitter {
         if (line.startsWith('FG:')) this._onName(line.slice(3).trim());
       }
     });
-    this.child.on('error', () => {});
-    this.child.on('exit', () => {
-      this.child = null;
+    child.on('error', () => {});
+    child.on('exit', () => {
+      if (this.child === child) this.child = null; // a stale child must not clear a newer one
+      else return;
       if (this.wanted) {
+        // back off if it keeps dying quickly (e.g. PowerShell blocked by policy)
+        this.failures = Date.now() - startedAt < 10000 ? this.failures + 1 : 0;
         clearTimeout(this.restartTimer);
-        this.restartTimer = setTimeout(() => this.start(), 5000);
+        this.restartTimer = setTimeout(() => this.start(), Math.min(60000, 5000 * 2 ** Math.min(this.failures, 4)));
       }
     });
   }

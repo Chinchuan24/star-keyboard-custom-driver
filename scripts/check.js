@@ -46,6 +46,23 @@ const { DeviceManager } = require('../src/main/deviceManager');
   const inst = dm.get(d.id).inst;
   console.log(`50 setState calls -> ${inst.writes} driver writes (coalesced), final hue ${inst.state.hue}`, results.every((r) => r.ok));
   await dm.call(d.id, 'save');
+  // Scans never overlap: requests during a slow (async) scan coalesce into ONE follow-up scan,
+  // and the event loop stays free while a scan is pending.
+  let enumCalls = 0;
+  let concurrent = 0;
+  let maxConcurrent = 0;
+  dm._enumerate = async () => {
+    enumCalls++; concurrent++; maxConcurrent = Math.max(maxConcurrent, concurrent);
+    await new Promise((r) => setTimeout(r, 150));
+    concurrent--;
+    return require('../src/main/drivers/mock.js').fakeDevices();
+  };
+  let ticks = 0;
+  const tick = setInterval(() => ticks++, 10);
+  await Promise.all([dm.poll(), dm.poll(), dm.poll(), dm._scan(false), dm.poll()]);
+  clearInterval(tick);
+  console.log(`5 overlapping scan requests -> ${enumCalls} enumerations, max concurrent ${maxConcurrent}, event loop ticks during scans ${ticks}`);
+  if (enumCalls !== 2 || maxConcurrent !== 1 || ticks < 10) throw new Error('scan coalescing / non-blocking check failed');
   dm._enumerate = () => [];
   await dm.poll();
   console.log('after unplug:', dm.list().length, 'devices');

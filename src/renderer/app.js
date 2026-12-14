@@ -119,6 +119,7 @@
     $$('.nav-item').forEach((n) => n.classList.toggle('active', n.dataset.page === page));
     $$('.page').forEach((p) => p.classList.toggle('active', p.id === `page-${page}`));
     if (page === 'profiles') refreshRecentApps();
+    if (page === 'lighting') Preview.wake();
   }
 
   // ---------------- devices ----------------
@@ -278,19 +279,26 @@
     el.style.setProperty('--p', `${((v - el.min) / (el.max - el.min || 1)) * 100}%`);
   }
 
+  let effectListKey = '';
+  $('#effectList').addEventListener('click', (e) => {
+    const b = e.target.closest('.effect');
+    if (!b) return;
+    $$('#effectList .effect').forEach((x) => x.classList.remove('sel'));
+    b.classList.add('sel');
+    queueApply({ effect: Number(b.dataset.id) });
+  });
+
   function renderLighting() {
     const d = sel();
     if (!d) return;
     const c = caps(d), st = d.state;
-    $('#effectList').innerHTML = (c.effects || []).map((e) => `<button class="effect ${e.id === st.effect ? 'sel' : ''}" data-id="${e.id}" title="Switch to ${esc(e.name)}">
+    const listKey = `${d.id}|${(c.effects || []).map((e) => e.id + e.name).join(',')}|${(c.reactiveEffects || []).join(',')}`;
+    if (listKey !== effectListKey) {
+      effectListKey = listKey;
+      $('#effectList').innerHTML = (c.effects || []).map((e) => `<button class="effect" data-id="${e.id}" title="Switch to ${esc(e.name)}">
         <span>${esc(e.name)}</span>${(c.reactiveEffects || []).includes(e.id) ? '<span class="tag tag-cyan">Reacts to keys</span>' : ''}</button>`).join('') || '<p class="hint">This keyboard reports no effects.</p>';
-    $$('#effectList .effect').forEach((b) => {
-      b.onclick = () => {
-        $$('#effectList .effect').forEach((x) => x.classList.remove('sel'));
-        b.classList.add('sel');
-        queueApply({ effect: Number(b.dataset.id) });
-      };
-    });
+    }
+    $$('#effectList .effect').forEach((b) => b.classList.toggle('sel', Number(b.dataset.id) === st.effect));
     const bc = c.brightness || { min: 0, max: 255 };
     const bs = $('#brightSlider'); bs.min = bc.min; bs.max = bc.max;
     setSlider(bs, st.brightness != null ? st.brightness : bc.max);
@@ -325,14 +333,17 @@
       img.data[i] = cr; img.data[i + 1] = cg; img.data[i + 2] = cb;
       img.data[i + 3] = r > 0.985 ? Math.round((1 - r) / 0.015 * 255) : 255;
     }
-    wheelImg = img;
+    wheelImg = document.createElement('canvas');
+    wheelImg.width = W; wheelImg.height = W;
+    wheelImg.getContext('2d').putImageData(img, 0, 0);
   }
   function renderColor() {
     const d = sel();
     if (!d) return;
     const st = d.state, hue = st.hue || 0, sat = st.sat == null ? 255 : st.sat;
     if (!wheelImg) drawWheelBase();
-    wctx.putImageData(wheelImg, 0, 0);
+    wctx.clearRect(0, 0, wheel.width, wheel.height);
+    wctx.drawImage(wheelImg, 0, 0);
     const R = wheel.width / 2, a = (hue / 255) * 2 * Math.PI, r = (sat / 255) * (R - 6);
     const x = R + Math.cos(a) * r, y = R + Math.sin(a) * r;
     wctx.lineWidth = 3; wctx.strokeStyle = '#000'; wctx.beginPath(); wctx.arc(x, y, 9, 0, 7); wctx.stroke();
@@ -490,6 +501,7 @@
       b.innerHTML = Icons.icon(on ? 'stop' : 'play') + (on ? 'Stop' : 'Start');
     });
     $('#sbFx').textContent = kind ? FX_NAMES[kind] : 'Idle';
+    api.fxState(kind); // main never auto-saves while a software effect is driving the keyboard
     if (!kind) $('#focusClock').textContent = `${String(fxOpt('#focusMin')).padStart(2, '0')}:00`;
     updatePreview();
   }
@@ -588,6 +600,7 @@
   function renderRules() {
     if (!S.settings) return;
     $('#autoSwitch').checked = !!S.settings.autoSwitch;
+    syncSwitchLabels();
     $('#defaultProfile').value = S.settings.defaultProfileId || '';
     const rules = S.settings.appRules || [];
     $('#rulesList').innerHTML = rules.map((r, i) => {
@@ -650,6 +663,15 @@
   const getPath = (o, p) => p.split('.').reduce((a, k) => (a == null ? a : a[k]), o);
   const makePatch = (p, v) => p.split('.').reverse().reduce((acc, k) => ({ [k]: acc }), v);
 
+  // "On"/"Off" text next to a switch always mirrors the switch itself
+  function syncSwitchLabels() {
+    $$('.switch-label').forEach((l) => {
+      const t = l.querySelector('.sw-text'), i = l.querySelector('input');
+      if (t && i) t.textContent = i.checked ? 'On' : 'Off';
+    });
+  }
+  document.addEventListener('change', (e) => { if (e.target.matches && e.target.matches('.switch-label input')) syncSwitchLabels(); });
+
   function renderSettingsValues() {
     const s = S.settings;
     if (!s) return;
@@ -660,6 +682,8 @@
       else el.value = v == null ? '' : v;
     });
     $('#syncAll').checked = !!s.syncAll;
+    $('#autoSwitch').checked = !!s.autoSwitch;
+    syncSwitchLabels();
     document.body.classList.toggle('reduce', !!s.reduceEffects);
     setSlider($('#fxRate'), s.softFxRate || 25);
     $('#fxRateVal').textContent = `${s.softFxRate || 25} per second`;
@@ -795,7 +819,7 @@
   // ---------------- tour ----------------
   const TOUR = [
     { page: 'devices', nav: 'devices', title: 'Your keyboards', text: 'Plug in your keyboard and it appears on the Devices page. If you have more than one, pick which one to edit with the selector at the top.' },
-    { page: 'lighting', nav: 'lighting', title: 'Change the lighting', text: 'Choose an effect, brightness, speed and colour, or press one of the Quick Looks. Changes show instantly. Press "Save to keyboard" (yellow button) to keep them after unplugging.' },
+    { page: 'lighting', nav: 'lighting', title: 'Change the lighting', text: 'Choose an effect, brightness, speed and colour, or press one of the Quick Looks. Changes show instantly. They are kept on the keyboard automatically; "Save to keyboard" (yellow button) saves right away.' },
     { page: 'effects', nav: 'effects', title: 'Live effects', text: 'Make your keyboard react to music, match your screen, show CPU load or run a focus timer. Press Stop and your previous lighting comes back.' },
     { page: 'profiles', nav: 'profiles', title: 'Profiles and shortcuts', text: 'Save looks as profiles and let them switch automatically per program. Press Ctrl+K anywhere to search every action. You can reopen this tour from Settings.' },
   ];
@@ -823,7 +847,11 @@
   $('#tourBtn').onclick = startTour;
 
   // ---------------- events from main ----------------
+  let devSig = '';
   api.on('devices:changed', (list) => {
+    const sig = JSON.stringify(list.map((d) => [d.id, d.name, d.status, d.lastError, d.capabilities]));
+    if (sig === devSig && list.length === S.devices.length) return;
+    devSig = sig;
     // keep local state for the selected device while the user is dragging
     const cur = sel();
     if (cur && (dragging || rafQueued)) {
@@ -840,6 +868,7 @@
     if (id === S.selectedId && !dragging) renderLighting();
   });
   api.on('toast', (t) => toast(t.type, t.msg));
+  api.on('saved', () => { flashApplied('Saved to keyboard'); toast('success', 'Saved to keyboard', 1800); });
   api.on('lights:changed', ({ off, reason }) => {
     S.lightsOff = off ? reason : null;
     engine.paused = !!off;
@@ -875,7 +904,9 @@
     renderSettingsValues();
     renderLights();
     setFxUi(null);
-    setDevices(await api.listDevices().catch(() => []));
+    const first = await api.listDevices().catch(() => []);
+    devSig = JSON.stringify(first.map((d) => [d.id, d.name, d.status, d.lastError, d.capabilities]));
+    setDevices(first);
     if (!S.settings.tourDone) setTimeout(startTour, 400);
   }
   boot();

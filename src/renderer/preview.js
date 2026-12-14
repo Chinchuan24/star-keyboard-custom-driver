@@ -30,7 +30,7 @@
   let override = null; // { rgb:[r,g,b] } or { perKey: [[r,g,b],...] }
   let ripples = [];
   let stars = new Float32Array(KEYS.length);
-  let last = 0, running = false, lastAutoPress = 0;
+  let last = 0, running = false, looping = false, dirty = true, lastAutoPress = 0;
 
   function modeFor(name, reactive) {
     const n = String(name || '').toLowerCase();
@@ -56,6 +56,8 @@
     ox = (w - unit * TOTAL_W) / 2;
     oy = (h - unit * TOTAL_H) / 2;
     buildOverlay(w, h);
+    dirty = true;
+    wake(); // canvas just became visible / resized
   }
 
   function rr(c, x, y, w, h, r) {
@@ -141,18 +143,30 @@
     const k = KEYS[i];
     if (!k) return;
     k.heat = 1;
+    dirty = true;
     ripples.push({ x: k.cx, y: k.cy, t });
     if (ripples.length > 8) ripples.shift();
   }
 
-  function frame(now) {
-    if (!running) return;
+  // The rAF loop only runs while the canvas is actually visible (window shown AND Lighting page open);
+  // wake() restarts it. Static looks are drawn once, not 30x per second.
+  function wake() {
+    if (!running || looping || !canvas || document.hidden || !canvas.offsetParent) return;
+    looping = true;
+    last = 0;
     requestAnimationFrame(frame);
-    if (document.hidden || !canvas.offsetParent) return;
+  }
+
+  function frame(now) {
+    if (!running || document.hidden || !canvas.offsetParent) { looping = false; return; }
+    requestAnimationFrame(frame);
     if (now - last < 33) return; // cap ~30 fps
     const t = now / 1000;
     const dt = last ? Math.min(0.1, (now - last) / 1000) : 0.033;
     last = now;
+    const animated = look.mode !== 'solid' && look.mode !== 'off' && look.mode !== 'gradient';
+    if (!animated && !dirty) return;
+    dirty = false;
     step(t, dt);
     draw(t);
   }
@@ -191,8 +205,8 @@
       new ResizeObserver(resize).observe(canvas);
       resize();
       running = true;
-      requestAnimationFrame(frame);
-      document.addEventListener('visibilitychange', () => { last = 0; });
+      wake();
+      document.addEventListener('visibilitychange', () => { last = 0; dirty = true; wake(); });
       window.addEventListener('keydown', (e) => {
         const i = byCode.get(e.code);
         if (i !== undefined) pressIndex(i, performance.now() / 1000);
@@ -206,9 +220,11 @@
         hue: hue || 0,
         sat: sat == null ? 255 : sat,
       };
+      dirty = true;
       return look.mode;
     },
-    setOverride(o) { override = o; },
+    setOverride(o) { override = o; dirty = true; },
+    wake,
     modeFor,
   };
 })();

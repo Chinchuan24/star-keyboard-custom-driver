@@ -12,6 +12,7 @@ const CMD = { PROTOCOL: 0x01, SET: 0x07, GET: 0x08, SAVE: 0x09 };
 const UNHANDLED = 0xff;
 const REPORT_LEN = 32; // payload; written with a leading report id 0x00 (33 bytes)
 const READ_TIMEOUT_MS = 500;
+const CLOSE_TIMEOUT_MS = 1000;
 const MIN_PROTOCOL = 9; // VIA v3 custom channels
 const PROBE_MAX = 64;
 
@@ -63,6 +64,8 @@ const clampByte = (v, label) => {
 
 class ViaDriver {
   static id = 'via';
+  // Optional hint for the device manager's quick (VID/PID-filtered) scans.
+  static knownIds = [[0x342d, 0xe401]];
 
   static match(hidDevice) {
     return !!hidDevice
@@ -86,21 +89,29 @@ class ViaDriver {
     this._waiter = null;
     this._pending = {};
     this._pendingPromise = null;
+    this._openGen = 0;
   }
 
   // ---------- lifecycle ----------
 
+  // All HID I/O goes through node-hid's HIDAsync (open/write/read/close run off the main thread).
   async open() {
     if (this.opened) return;
     const HID = require('node-hid');
+    const gen = ++this._openGen;
+    let h;
     try {
-      this.hid = new HID.HID(this.dev.path);
+      h = await HID.HIDAsync.open(this.dev.path);
     } catch (e) {
-      this.hid = null;
       throw new Error(`Could not open keyboard HID interface: ${e.message}`);
     }
-    this.hid.on('data', (buf) => this._onData(buf));
-    this.hid.on('error', (e) => this._fail(e));
+    if (gen !== this._openGen) { // close() was called while opening
+      this._closeHandle(h);
+      throw new Error('Keyboard closed while opening');
+    }
+    this.hid = h;
+    h.on('data', (buf) => { if (this.hid === h) this._onData(buf); });
+    h.on('error', (e) => { if (this.hid === h) this._fail(e); });
     this.opened = true;
     try {
       await this._enqueue(async () => {
@@ -114,15 +125,23 @@ class ViaDriver {
     }
   }
 
+  // Never hangs: the native close is given CLOSE_TIMEOUT_MS, then abandoned.
   async close() {
+    this._openGen++;
     this.opened = false;
     this._rejectWaiter(new Error('Keyboard closed'));
     const h = this.hid;
     this.hid = null;
-    if (h) {
-      try { h.removeAllListeners(); h.on('error', () => {}); } catch { /* ignore */ }
-      try { h.close(); } catch { /* ignore */ }
-    }
+    if (h) await this._closeHandle(h);
+  }
+
+  _closeHandle(h) {
+    try { h.on('error', () => {}); } catch { /* ignore */ }
+    let t;
+    return Promise.race([
+      Promise.resolve().then(() => h.close()).catch(() => {}),
+      new Promise((r) => { t = setTimeout(r, CLOSE_TIMEOUT_MS); }),
+    ]).finally(() => clearTimeout(t));
   }
 
   getInfo() {
@@ -244,13 +263,12 @@ class ViaDriver {
       this._waiter = { prefix: req.slice(0, prefixLen), timer, resolve, reject };
       const out = new Array(REPORT_LEN + 1).fill(0);
       req.forEach((b, i) => { out[i + 1] = b; });
-      try {
-        this.hid.write(out);
-      } catch (e) {
-        this._rejectWaiter(new Error('write failed'));
-        this._fail(e);
-        reject(new Error(`Keyboard disconnected: ${e.message}`));
-      }
+      const h = this.hid;
+      Promise.resolve().then(() => h.write(out)).catch((e) => {
+        // _fail rejects the waiter (this request) with a "Keyboard disconnected" error.
+        if (this.hid === h) this._fail(e);
+        else this._rejectWaiter(new Error(`Keyboard disconnected: ${e && e.message ? e.message : e}`));
+      });
     });
   }
 
@@ -341,7 +359,23 @@ class ViaDriver {
 
   async _apply(b) {
     if (b.effect !== undefined) { await this._setValue('effect', b.effect); this.cache.effect = b.effect; }
-    if (b.brightness !== undefined) { await this._setValue('brightness', b.brightness); this.cache.brightness = b.brightness; }
+    // The firmware quantises brightness and reads back slightly lower than what was written, so
+    // re-sending a value we just read would dim the keyboard a little every time. Skip no-op writes,
+    // read back the real value, and nudge upward until the read-back matches the target.
+    if (b.brightness !== undefined && b.brightness !== this.cache.brightness) {
+      const target = b.brightness;
+      await this._setValue('brightness', target);
+      let [actual] = await this._getValue('brightness');
+      const settled = () => !this._pending || Object.keys(this._pending).length === 0;
+      for (let bump = 1; bump <= 6 && actual < target && target + bump <= 255 && settled(); bump++) {
+        await this._setValue('brightness', target + bump);
+        [actual] = await this._getValue('brightness');
+        if (actual > target) { // overshot: step back to the closest value not above the previous try
+          break;
+        }
+      }
+      this.cache.brightness = actual;
+    }
     if (b.speed !== undefined) { await this._setValue('speed', b.speed); this.cache.speed = b.speed; }
     if (b.hue !== undefined || b.sat !== undefined) {
       const hue = b.hue !== undefined ? b.hue : this.cache.hue;
