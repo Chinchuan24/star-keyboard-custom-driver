@@ -6,6 +6,8 @@ A free, open-source Windows app for controlling the RGB lighting on **Star keybo
 
 It was made because we could not find working official software for these boards. Plug the keyboard in, open the app, and change the lights.
 
+**[Download the latest version for Windows](https://github.com/Chinchuan24/star-keyboard-custom-driver/releases/latest)** - one `.exe`, no install needed.
+
 > **Unofficial project.** Not made by, affiliated with, or endorsed by the keyboard's manufacturer.
 
 ![Lighting page](docs/lighting.png)
@@ -72,6 +74,15 @@ Known limits on the Stars80:
 
 ## Install and run
 
+### Download (easiest)
+
+1. Get `StarKeyboardDriver-1.0.0-portable.exe` from the [latest release](https://github.com/Chinchuan24/star-keyboard-custom-driver/releases/latest).
+2. Double-click it. Nothing is installed.
+
+The `.exe` is not code-signed, so Windows SmartScreen may show a warning the first time: click **More info**, then **Run anyway**. It unpacks itself on each launch, so the window takes a few seconds to appear.
+
+### Run from source
+
 You need [Node.js](https://nodejs.org) 20 or newer.
 
 ```powershell
@@ -85,7 +96,7 @@ Other commands:
 
 - `npm run dev` runs the app with a fake keyboard, so you can try it without hardware
 - `npm run check` runs the syntax and driver self-test
-- `npm run dist` builds a portable `.exe` (this build has not been tested yet)
+- `npm run dist` builds the portable `.exe` into `dist/`
 
 Close the vendor's software and VIA/web configurators first: only one program can talk to the keyboard's lighting channel at a time.
 
